@@ -1,13 +1,16 @@
 """App FastAPI: REST, WebSocket /ws, mở cổng TCP cho worker trong lifespan, phục vụ client đã build."""
 import asyncio
+from collections import deque
+from math import ceil
 import os
 import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import monotonic
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
@@ -19,6 +22,68 @@ from server.problems import Model, Problem, check_size, insert_problem, update_p
 from server.realtime import Hub
 
 MAX_PENDING_PER_USER = 3
+LOGIN_WINDOW_SECONDS = 60
+LOGIN_IP_LIMIT = 20
+LOGIN_USERNAME_LIMIT = 5
+LOGIN_SCRYPT_SLOTS = 4
+LOGIN_MAX_KEYS = 8192
+DUMMY_PASSWORD_HASH = hash_password("invalid-password")
+
+
+class LoginLimiter:
+    def __init__(self):
+        self.attempts = {}
+        self.clock = monotonic
+
+    def check(self, ip, username):
+        instant = self.clock()
+        keys = (("ip", ip, LOGIN_IP_LIMIT), ("username", username, LOGIN_USERNAME_LIMIT))
+        retry = 0
+        for kind, value, limit in keys:
+            key = (kind, value)
+            entries = self.attempts.get(key)
+            if entries is None:
+                continue
+            while entries and entries[0] <= instant - LOGIN_WINDOW_SECONDS:
+                entries.popleft()
+            if entries:
+                if len(entries) >= limit:
+                    retry = max(retry, ceil(entries[0] + LOGIN_WINDOW_SECONDS - instant))
+            else:
+                del self.attempts[key]
+        if retry:
+            raise HTTPException(429, "Quá nhiều lần đăng nhập", headers={"Retry-After": str(max(1, retry))})
+
+        if len(self.attempts) + sum((kind, value) not in self.attempts for kind, value, _ in keys) > LOGIN_MAX_KEYS:
+            # Xóa khóa hết hạn khi bộ nhớ đầy; từ chối khóa mới nếu tải vẫn vượt trần.
+            for key, entries in list(self.attempts.items()):
+                if entries[-1] <= instant - LOGIN_WINDOW_SECONDS:
+                    del self.attempts[key]
+            if len(self.attempts) + sum((kind, value) not in self.attempts for kind, value, _ in keys) > LOGIN_MAX_KEYS:
+                raise HTTPException(429, "Quá nhiều lần đăng nhập", headers={"Retry-After": str(LOGIN_WINDOW_SECONDS)})
+
+        for kind, value, _ in keys:
+            self.attempts.setdefault((kind, value), deque()).append(instant)
+
+
+async def limited_verify(password, stored, slots):
+    if slots.locked():
+        raise HTTPException(429, "Quá nhiều lần đăng nhập", headers={"Retry-After": "1"})
+    await slots.acquire()
+    try:
+        task = asyncio.create_task(asyncio.to_thread(verify_password, password, stored))
+    except BaseException:
+        slots.release()
+        raise
+
+    def release_slot(done):
+        # Cancellation của request không dừng scrypt trong thread; giữ slot tới khi thread kết thúc.
+        if not done.cancelled():
+            done.exception()
+        slots.release()
+
+    task.add_done_callback(release_slot)
+    return await asyncio.shield(task)
 
 
 class Login(Model):
@@ -89,6 +154,8 @@ def create_app(db_path=None, secret=None, worker_port=None):
             db.conn.close()
 
     app = FastAPI(lifespan=lifespan)
+    app.state.login_limiter = LoginLimiter()
+    app.state.login_slots = asyncio.Semaphore(LOGIN_SCRYPT_SLOTS)
 
     @app.middleware("http")
     async def same_origin_writes(request, call_next):
@@ -101,17 +168,28 @@ def create_app(db_path=None, secret=None, worker_port=None):
     @app.post("/api/auth/login")
     async def login(body: Login, request: Request, response: Response):
         db = app.state.db
+        # Chỉ dùng địa chỉ peer trực tiếp; proxy header do client tự gửi không đáng tin.
+        ip = request.client.host if request.client else "<unknown>"
+        app.state.login_limiter.check(ip, body.username)
         user = db.one("SELECT * FROM users WHERE username=?", (body.username,))
         # scrypt tốn vài chục ms CPU: chạy ở thread để không chặn event loop (và cổng worker).
-        if not user or user["disabled"] or not await asyncio.to_thread(verify_password, body.password, user["password_hash"]):
+        stored = user["password_hash"] if user and not user["disabled"] else DUMMY_PASSWORD_HASH
+        verified = await limited_verify(body.password, stored, app.state.login_slots)
+        if not user or user["disabled"] or not verified:
             raise HTTPException(401, "Sai tên đăng nhập hoặc mật khẩu")
         token = secrets.token_urlsafe(32)
-        db.execute("DELETE FROM sessions WHERE expires_at<=?", (now(),))
-        # DB chỉ lưu SHA-256 của token: lộ DB cũng không dùng được phiên.
-        db.execute("INSERT INTO sessions VALUES(?,?,?)", (token_hash(token), user["id"], now() + 86400000))
+        with db.conn:
+            # Chặn writer từ connection khác trong lúc kiểm tra lại và cấp session.
+            db.conn.execute("BEGIN IMMEDIATE")
+            current = db.one("SELECT id,username,role,password_hash,disabled FROM users WHERE id=?", (user["id"],))
+            if not current or current["disabled"] or current["password_hash"] != user["password_hash"]:
+                raise HTTPException(401, "Sai tên đăng nhập hoặc mật khẩu")
+            db.conn.execute("DELETE FROM sessions WHERE expires_at<=?", (now(),))
+            # DB chỉ lưu SHA-256 của token: lộ DB cũng không dùng được phiên.
+            db.conn.execute("INSERT INTO sessions VALUES(?,?,?)", (token_hash(token), current["id"], now() + 86400000))
         response.set_cookie("session", token, httponly=True, samesite="strict", max_age=86400,
                             secure=request.url.scheme == "https")
-        return {k: user[k] for k in ("id", "username", "role")}
+        return {k: current[k] for k in ("id", "username", "role")}
 
     @app.post("/api/auth/logout")
     async def logout(request: Request, response: Response):
@@ -167,9 +245,15 @@ def create_app(db_path=None, secret=None, worker_port=None):
         return {"id": sid}
 
     @app.get("/api/submissions")
-    async def submissions(user=Depends(current_user)):
-        return app.state.db.all("SELECT id,problem_id,language,state,verdict,submitted_at FROM submissions "
-                                "WHERE user_id=? ORDER BY id DESC LIMIT 100", (user["id"],))
+    async def submissions(limit: int = Query(100, ge=1, le=100),
+                          before_id: int | None = Query(None, gt=0, le=9223372036854775807), user=Depends(current_user)):
+        # Giữ điều kiện chủ sở hữu trong mọi trang; ID nhỏ hơn cursor tránh lặp khi có bài mới.
+        sql = "SELECT id,problem_id,language,state,verdict,submitted_at FROM submissions WHERE user_id=?"
+        args = [user["id"]]
+        if before_id is not None:
+            sql += " AND id<?"
+            args.append(before_id)
+        return app.state.db.all(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))
 
     @app.get("/api/submissions/{sid}")
     async def submission(sid: int, user=Depends(current_user)):
@@ -203,7 +287,14 @@ def create_app(db_path=None, secret=None, worker_port=None):
 
     @app.post("/api/admin/problems", status_code=201)
     async def add_problem(body: Problem, user=Depends(admin_user)):
-        pid = insert_problem(app.state.db, checked(body))
+        problem = checked(body)
+        pid = insert_problem(
+            app.state.db, problem,
+            audit_callback=lambda target_id: app.state.db.insert_admin_audit(
+                user["id"], "problem.create", "problem", target_id,
+                {"title": problem.title, "difficulty": problem.difficulty, "test_count": len(problem.tests)},
+            ),
+        )
         await app.state.hub.publish()
         return {"id": pid}
 
@@ -213,14 +304,28 @@ def create_app(db_path=None, secret=None, worker_port=None):
         # Đề đã có bài nộp thì không đổi nội dung/test: kết quả cũ sẽ không còn khớp đề. Ẩn/hiện vẫn dùng PATCH.
         if has_submissions(pid):
             raise HTTPException(409, "Đề đã có bài nộp nên không sửa được nội dung; hãy tạo đề mới")
-        update_problem(app.state.db, pid, checked(body))
+        problem = checked(body)
+        update_problem(
+            app.state.db, pid, problem,
+            audit_callback=lambda target_id: app.state.db.insert_admin_audit(
+                user["id"], "problem.update", "problem", target_id,
+                {"title": problem.title, "difficulty": problem.difficulty, "test_count": len(problem.tests)},
+            ),
+        )
         await app.state.hub.publish()
         return {"id": pid}
 
     @app.patch("/api/admin/problems/{pid}")
     async def visibility(pid: int, body: Visibility, user=Depends(admin_user)):
-        get_problem(pid, user)
-        app.state.db.execute("UPDATE problems SET hidden=? WHERE id=?", (body.hidden, pid))
+        problem = get_problem(pid, user)
+        if bool(problem["hidden"]) != body.hidden:
+            # Thay đổi hiển thị và audit cùng commit; lỗi audit sẽ rollback trạng thái đề.
+            with app.state.db.conn:
+                app.state.db.conn.execute("UPDATE problems SET hidden=? WHERE id=?", (body.hidden, pid))
+                app.state.db.insert_admin_audit(
+                    user["id"], "problem.hide" if body.hidden else "problem.show", "problem", pid,
+                    {"hidden": body.hidden},
+                )
         await app.state.hub.publish()
         return {"ok": True}
 
@@ -237,15 +342,27 @@ def create_app(db_path=None, secret=None, worker_port=None):
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         try:
+            # User và audit phải cùng transaction để không tồn tại user không có vết quản trị.
+            with app.state.db.conn:
+                uid = app.state.db.conn.execute(
+                    "INSERT INTO users(username,password_hash,role) VALUES(?,?,?)",
+                    (body.username, hashed, body.role),
+                ).lastrowid
+                app.state.db.insert_admin_audit(
+                    user["id"], "user.create", "user", uid,
+                    {"username": body.username, "role": body.role},
+                )
+        except sqlite3.IntegrityError as exc:
             # Cột username là UNIQUE: hai request cùng tên thì request sau nhận 409.
-            uid = app.state.db.execute("INSERT INTO users(username,password_hash,role) VALUES(?,?,?)", (body.username, hashed, body.role))
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, "Tên tài khoản đã tồn tại")
+            if "users.username" in str(exc):
+                raise HTTPException(409, "Tên tài khoản đã tồn tại")
+            raise
         return {"id": uid}
 
     @app.patch("/api/admin/users/{uid}")
     async def edit_user(uid: int, body: EditUser, user=Depends(admin_user)):
-        if not app.state.db.one("SELECT id FROM users WHERE id=?", (uid,)):
+        target = app.state.db.one("SELECT id,username,disabled FROM users WHERE id=?", (uid,))
+        if not target:
             raise HTTPException(404, "Không tìm thấy tài khoản")
         if body.disabled and uid == user["id"]:
             raise HTTPException(400, "Không tự khóa tài khoản đang dùng")
@@ -256,24 +373,64 @@ def create_app(db_path=None, secret=None, worker_port=None):
             except ValueError as exc:
                 raise HTTPException(400, str(exc))
         with app.state.db.conn:
-            if hashed:
+            # Khóa ghi sau khi scrypt hoàn tất để đọc trạng thái mới nhất và ghi audit cùng transaction.
+            app.state.db.conn.execute("BEGIN IMMEDIATE")
+            target = app.state.db.one("SELECT id,username,disabled FROM users WHERE id=?", (uid,))
+            if not target:
+                raise HTTPException(404, "Không tìm thấy tài khoản")
+            disabled_changed = body.disabled is not None and bool(target["disabled"]) != body.disabled
+            if hashed is not None:
                 app.state.db.conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hashed, uid))
             if body.disabled is not None:
                 app.state.db.conn.execute("UPDATE users SET disabled=? WHERE id=?", (body.disabled, uid))
-            if hashed or body.disabled:
+            # Giữ nguyên cơ chế thu hồi phiên: reset mật khẩu hoặc khóa tài khoản sẽ xóa session.
+            if hashed is not None or body.disabled:
                 app.state.db.conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            if hashed is not None:
+                app.state.db.insert_admin_audit(
+                    user["id"], "user.reset_password", "user", uid,
+                    {"username": target["username"]},
+                )
+            if disabled_changed:
+                app.state.db.insert_admin_audit(
+                    user["id"], "user.disable" if body.disabled else "user.enable", "user", uid,
+                    {"username": target["username"], "disabled": body.disabled},
+                )
         # publish kiểm lại token của mọi WebSocket nên phiên vừa bị hủy cũng bị đóng tại đây.
         await app.state.hub.publish()
         return {"ok": True}
+
+    @app.get("/api/admin/audit-logs")
+    async def audit_logs(limit: int = Query(50, ge=1, le=100),
+                         before_id: int | None = Query(None, ge=1, le=9223372036854775807),
+                         user=Depends(admin_user)):
+        if before_id is None:
+            return app.state.db.all(
+                "SELECT id,actor_id,action,target_type,target_id,created_at,metadata_json "
+                "FROM admin_audit_logs ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+        return app.state.db.all(
+            "SELECT id,actor_id,action,target_type,target_id,created_at,metadata_json "
+            "FROM admin_audit_logs WHERE id<? ORDER BY id DESC LIMIT ?",
+            (before_id, limit),
+        )
 
     @app.get("/api/admin/workers")
     async def workers(user=Depends(admin_user)):
         return {"workers": app.state.engine.view(), "queue": app.state.engine.queue.qsize()}
 
     @app.get("/api/admin/submissions")
-    async def admin_submissions(user=Depends(admin_user)):
-        return app.state.db.all("SELECT s.id,s.user_id,u.username,s.problem_id,s.language,s.state,s.verdict,s.submitted_at "
-                                "FROM submissions s JOIN users u ON u.id=s.user_id ORDER BY s.id DESC LIMIT 100")
+    async def admin_submissions(limit: int = Query(100, ge=1, le=100),
+                                before_id: int | None = Query(None, gt=0, le=9223372036854775807), user=Depends(admin_user)):
+        sql = ("SELECT s.id,s.user_id,u.username,s.problem_id,s.language,s.state,s.verdict,s.submitted_at "
+               "FROM submissions s JOIN users u ON u.id=s.user_id")
+        args = []
+        if before_id is not None:
+            # Cursor trên khóa chính giữ thứ tự ổn định khi duyệt lịch sử của mọi USER.
+            sql += " WHERE s.id<?"
+            args.append(before_id)
+        return app.state.db.all(sql + " ORDER BY s.id DESC LIMIT ?", (*args, limit))
 
     @app.websocket("/ws")
     async def websocket(ws: WebSocket):
