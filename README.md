@@ -41,7 +41,7 @@ Chức năng:
 - **Giao lại khi mất kết nối**: worker mất kết nối hoặc quá hạn công việc thì bài được giao cho worker khác; tối đa 3 lần giao, quá thì kết quả là SE.
 - **Kết quả**: 6 verdict của bài làm `AC`, `WA`, `TLE`, `MLE`, `RE`, `CE`, cộng `SE` khi lỗi hệ thống.
 - **Realtime**: trạng thái bài nộp, tiến độ từng test và bảng xếp hạng cập nhật qua WebSocket, không cần tải lại trang.
-- **ADMIN**: quản lý đề (thêm, sửa khi chưa có bài nộp, ẩn/hiện ngay trên web; bộ test lớn nạp bằng lệnh file JSON), quản lý người dùng (tạo, khóa, đặt lại mật khẩu), theo dõi máy chấm và hàng đợi, xem mọi bài nộp.
+- **ADMIN**: quản lý đề (thêm, sửa khi chưa có bài nộp, ẩn/hiện ngay trên web; bộ test lớn nạp bằng lệnh file JSON), quản lý người dùng (tạo, khóa, đặt lại mật khẩu), theo dõi máy chấm và hàng đợi, xem mọi bài nộp. Mọi thao tác quản trị trên đề và tài khoản được ghi **nhật ký** (xem qua API `GET /api/admin/audit-logs`).
 
 ---
 
@@ -70,8 +70,8 @@ Thư viện Python liệt kê trong `source/requirements.txt` (chạy) và `sour
 ### 1. Clone repository
 
 ```bash
-git clone <URL repo của nhóm>
-cd assignment-network-project/source
+git clone https://github.com/datnt-numenor/JudgeHive.git
+cd JudgeHive/source
 ```
 
 ### 2. Tạo secret và chạy
@@ -148,6 +148,13 @@ docker run --rm --name judgehive-test -v "$PWD:/src" -w /src -v /var/run/docker.
 | `tests/test_worker_link.py` | Đăng ký, trần 16 kết nối, không heartbeat, giao bài, `attempt_id`, hạn công việc, giao lại tối đa 3 lần | Không |
 | `tests/test_web.py` | Phân quyền, không lộ test ẩn, phiên, Origin, giới hạn nộp bài, file đề, WebSocket | Không |
 | `tests/test_grading.py` | Verdict, không lộ output/mã thoát, đo thời gian, worker hủy bài khi mất server | Không |
+| `tests/test_difficulty.py` | Độ khó của đề: cột trong DB, nâng cấp DB cũ, file đề, API | Không |
+| `tests/test_problem_list.py` | Danh sách đề: trạng thái của chính người xem và tỉ lệ AC | Không |
+| `tests/test_problem_editor.py` | Admin thêm/sửa đề trên web: quyền, kiểm tra dữ liệu, không sửa đề đã có bài nộp | Không |
+| `tests/test_submission_pagination.py` | Phân trang bài nộp bằng `limit`/`before_id`: USER chỉ thấy bài của mình, không lặp/sót khi có bài mới, tham số sai trả 422 | Không |
+| `tests/test_login_limit.py` | Giới hạn đăng nhập theo IP/tên đăng nhập, 429 và `Retry-After`, giới hạn scrypt chạy cùng lúc | Không |
+| `tests/test_auth_race.py` | Không cấp phiên khi mật khẩu bị đổi trong lúc đang kiểm | Không |
+| `tests/test_admin_audit.py` | Ghi nhật ký mọi thao tác admin cùng transaction (ghi nhật ký lỗi thì hủy cả thao tác), không lưu dữ liệu nhạy cảm, quyền và phân trang API nhật ký | Không |
 | `tests/test_docker.py` | Chấm thật trong container (bật bằng `JH_DOCKER_TESTS=1`) | Có |
 | `tests/test_compose.py` | Smoke test hệ thống đang chạy (bật bằng `JH_COMPOSE_TESTS=1`) | Có |
 
@@ -225,11 +232,11 @@ Mỗi test chạy trong container mới: không mạng, RAM theo đề (không s
 
 | Method / URL | Quyền | Mô tả |
 |---|---|---|
-| POST `/api/auth/login` · POST `/api/auth/logout` · GET `/api/auth/me` | — | Đăng nhập, đăng xuất, thông tin phiên |
+| POST `/api/auth/login` · POST `/api/auth/logout` · GET `/api/auth/me` | — | Đăng nhập, đăng xuất, thông tin phiên. Đăng nhập trả 429 (kèm header `Retry-After`) khi vượt giới hạn (xem dưới bảng) |
 | GET `/api/problems` | Đăng nhập | Danh sách đề; mỗi đề có `difficulty` (`easy`/`medium`/`hard`), và thêm `status` (`"solved"` nếu người đang đăng nhập đã AC, `"attempted"` nếu đã nộp mà chưa AC, `null` nếu chưa nộp) và `ac_rate` (số bài AC / số bài đã chấm xong của đề, từ 0 đến 1; `null` nếu chưa có bài chấm xong) |
 | GET `/api/problems/{id}` | Đăng nhập | Đề (kèm `difficulty`) + test mẫu |
 | POST `/api/submissions` | Đăng nhập | Nộp `{problem_id, language, code}`; 429 nếu đã có 3 bài chờ chấm |
-| GET `/api/submissions` · GET `/api/submissions/{id}` | Đăng nhập | 100 bài mới nhất và chi tiết bài của mình |
+| GET `/api/submissions` · GET `/api/submissions/{id}` | Đăng nhập | Bài của mình, mới nhất trước (phân trang, xem dưới bảng) và chi tiết một bài |
 | GET `/api/scoreboard` | Đăng nhập | Bảng xếp hạng |
 | GET `/api/admin/problems/{id}` | Admin | Đề kèm toàn bộ test và `locked` (đề đã có bài nộp) |
 | POST `/api/admin/problems` | Admin | Thêm đề: cùng định dạng file đề (`title`, `statement`, `time_limit_ms`, `memory_limit_kib`, `difficulty`, `hidden`, `tests`) → 201 `{id}` |
@@ -237,9 +244,14 @@ Mỗi test chạy trong container mới: không mạng, RAM theo đề (không s
 | PATCH `/api/admin/problems/{id}` | Admin | Ẩn/hiện đề `{hidden}` |
 | GET/POST `/api/admin/users` · PATCH `/api/admin/users/{id}` | Admin | Quản lý người dùng |
 | GET `/api/admin/workers` | Admin | Worker đang kết nối và độ dài hàng đợi |
-| GET `/api/admin/submissions` | Admin | 100 bài nộp mới nhất của mọi người |
+| GET `/api/admin/submissions` | Admin | Bài nộp của mọi người, mới nhất trước (phân trang) |
+| GET `/api/admin/audit-logs` | Admin | Nhật ký thao tác admin: `id`, `actor_id`, `action` (`problem.create/update/hide/show`, `user.create/disable/enable/reset_password`), `target_type`, `target_id`, `created_at`, `metadata_json` (không chứa mật khẩu hay token). Phân trang |
 
 Lỗi trả `{"detail": "..."}`. Giới hạn: code 64 KiB; ngôn ngữ `python`, `cpp`, `java`.
+
+**Phân trang** (`/api/submissions`, `/api/admin/submissions`, `/api/admin/audit-logs`): tham số `limit` (1–100; mặc định 100 cho bài nộp, 50 cho nhật ký) và `before_id` (chỉ lấy các dòng có `id` nhỏ hơn). Trang sau dùng `before_id` = `id` của dòng cuối trang trước; trang trả ít hơn `limit` dòng là hết. Dùng cursor theo `id` thay cho offset nên có dòng mới chen vào cũng không lặp hay sót. Giao diện hiện chỉ tải trang đầu.
+
+**Giới hạn đăng nhập:** mỗi IP tối đa 20 lần, mỗi tên đăng nhập tối đa 5 lần trong 60 giây (tính cả lần đúng lẫn sai); tối đa 4 lần kiểm mật khẩu (scrypt) chạy cùng lúc. Vượt giới hạn → 429 kèm `Retry-After` (giây).
 
 ### 5. WebSocket `/ws`
 
