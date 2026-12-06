@@ -8,9 +8,9 @@
 
 | STT | Họ và Tên | MSSV | Email | Đóng góp |
 |-----|-----------|------|-------|----------|
-| 1 | Nguyễn Tiến Đạt | B23DCCN139 | datksnb2005@gmail.com | Giao thức TCP giữa server và worker (framing, đăng ký), điều phối và giao lại bài khi mất kết nối, WebSocket realtime |
+| 1 | Nguyễn Tiến Đạt | B23DCCN139 | datksnb2005@gmail.com | Giao thức TCP giữa server và worker (framing, đăng ký), điều phối và giao lại bài khi mất kết nối |
 | 2 | Nguyễn Văn Phúc | B23DCCN957 | phucmilalo@gmail.com | REST API, đăng nhập và phân quyền USER/ADMIN, cơ sở dữ liệu SQLite, chức năng quản trị |
-| 3 | Nguyễn Công Thành | B23DCCN771 | thanhnguyencong2005@gmail.com | Worker chấm bài trong Docker, phân loại verdict, giao diện React |
+| 3 | Nguyễn Công Thành | B23DCCN771 | thanhnguyencong2005@gmail.com | Worker chấm bài trong Docker, phân loại verdict, giao diện React, WebSocket realtime |
 
 **Tên nhóm:** Nhóm 09
 **Chủ đề đã đăng ký:** Xây dựng hệ thống chấm code tự động JudgeHive
@@ -132,33 +132,6 @@ npm run dev
 ```
 
 Vite chuyển `/api` và `/ws` sang server ở cổng 8000.
-
-### 5. Kiểm thử
-
-Chạy trong container, từ `source/`, sau khi `docker compose up --build -d` đã build image:
-
-```bash
-docker run --rm --name judgehive-test -v "$PWD:/src" -w /src -v /var/run/docker.sock:/var/run/docker.sock -e JH_DOCKER_TESTS=1 judgehive-v2-worker sh -c "pip install -q -r requirements-dev.txt && python -m pytest -p no:cacheprovider -q tests"
-```
-
-| File | Nội dung | Cần Docker |
-|---|---|---|
-| `tests/conftest.py` | Hàm dùng chung: server thật trên loopback, worker giả qua TCP, Docker giả cho runner | Không |
-| `tests/test_protocol.py` | Framing: nửa message, message dính nhau, dòng sai, giới hạn 64 KiB/8 MiB | Không |
-| `tests/test_worker_link.py` | Đăng ký, trần 16 kết nối, không heartbeat, giao bài, `attempt_id`, hạn công việc, giao lại tối đa 3 lần | Không |
-| `tests/test_web.py` | Phân quyền, không lộ test ẩn, phiên, Origin, giới hạn nộp bài, file đề, WebSocket | Không |
-| `tests/test_grading.py` | Verdict, không lộ output/mã thoát, đo thời gian, worker hủy bài khi mất server | Không |
-| `tests/test_difficulty.py` | Độ khó của đề: cột trong DB, nâng cấp DB cũ, file đề, API | Không |
-| `tests/test_problem_list.py` | Danh sách đề: trạng thái của chính người xem và tỉ lệ AC | Không |
-| `tests/test_problem_editor.py` | Admin thêm/sửa đề trên web: quyền, kiểm tra dữ liệu, không sửa đề đã có bài nộp | Không |
-| `tests/test_submission_pagination.py` | Phân trang bài nộp bằng `limit`/`before_id`: USER chỉ thấy bài của mình, không lặp/sót khi có bài mới, tham số sai trả 422 | Không |
-| `tests/test_login_limit.py` | Giới hạn đăng nhập theo IP/tên đăng nhập, 429 và `Retry-After`, giới hạn scrypt chạy cùng lúc | Không |
-| `tests/test_auth_race.py` | Không cấp phiên khi mật khẩu bị đổi trong lúc đang kiểm | Không |
-| `tests/test_admin_audit.py` | Ghi nhật ký mọi thao tác admin cùng transaction (ghi nhật ký lỗi thì hủy cả thao tác), không lưu dữ liệu nhạy cảm, quyền và phân trang API nhật ký | Không |
-| `tests/test_docker.py` | Chấm thật trong container (bật bằng `JH_DOCKER_TESTS=1`) | Có |
-| `tests/test_compose.py` | Smoke test hệ thống đang chạy (bật bằng `JH_COMPOSE_TESTS=1`) | Có |
-
-Năm file đầu là bộ test khóa contract của nhóm: sau khi đặt tag khóa thì không sửa test cũ, code phải theo test.
 
 ---
 
